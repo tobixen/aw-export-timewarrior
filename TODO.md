@@ -146,3 +146,23 @@ plain `pre-commit install` installs only the `pre-commit` stage, and
 by hand; setting `default_install_hook_types: [pre-commit, pre-push,
 commit-msg, prepare-commit-msg, post-commit]` would make one command
 enough and shorten that list.
+
+## A single afk-prompt answer shorter than its AFK period covers all of it
+
+Observed by AI on 2026-11-27:
+
+An answer ends at its own end (the rest of the period is plain `afk`)
+only when the AFK period has split or several answers.  A lone answer,
+say `tea` for five minutes of a fifteen-minute absence, is still
+stretched over the whole period.  The rest should be plain `afk` here
+too, unless the gap is under `UNANSWERED_REST_MIN`.
+
+## One-to-four-second slivers in `diff` suggestions
+
+Observed by AI on 2026-11-27:
+
+The diff for 2026-11-27 suggested intervals like `02:19:45 - 02:19:49 afk`
+and `09:00:50 - 09:00:51 bedtime`, apparently where the afk, lid and
+afk-prompt watchers disagree by a few seconds at a boundary.  Not looked
+into; they may want snapping to the neighbouring interval rather than an
+interval of their own.
