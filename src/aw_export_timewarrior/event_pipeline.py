@@ -315,7 +315,7 @@ class EventPipeline:
 
         # Check for missing or stale window events (only in live monitoring mode)
         if not self.end_time:
-            self._check_stale_window_events(window_events)
+            self._check_stale_window_events(window_events, merged_afk_events)
 
         afk_window_events = window_events + merged_afk_events
 
@@ -346,15 +346,32 @@ class EventPipeline:
         """Get the ask-away events fetched during the last pipeline run."""
         return self._ask_away_events
 
-    def _check_stale_window_events(self, window_events: list) -> None:
+    def _check_stale_window_events(self, window_events: list, afk_events: list) -> None:
         """Check if window events are missing or stale, and warn the user.
 
         This helps diagnose issues where aw-watcher-window is not running.
+        Skipped while the user is AFK: the window watcher rightly reports
+        nothing then, so the warning would be a false alarm.  The latest AFK
+        status only counts while it is current; one that ended longer ago
+        than the stale threshold may come from an AFK watcher that stopped
+        along with the window watcher.
 
         Args:
             window_events: List of window events fetched from ActivityWatch
+            afk_events: AFK/not-afk status events (AFK and lid watchers
+                merged), as filtered by max_mixed_interval and
+                min_lid_duration: the first minutes of an absence may not
+                show up yet, so one warning can still slip through then.
         """
         now = datetime.now(UTC)
+
+        if afk_events:
+            latest = max(afk_events, key=lambda e: get_event_range(e)[1])
+            if (
+                latest["data"].get("status") == "afk"
+                and now - get_event_range(latest)[1] < DEFAULT_STALE_EVENTS_THRESHOLD
+            ):
+                return
 
         # Don't warn too frequently
         if (

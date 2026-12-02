@@ -126,15 +126,6 @@ again in full when it completes.  Count it in `_take_over_current_event`
 for status events too, with a test like
 `tests/test_current_event_handover.py`.
 
-## "No window events found" every five minutes while AFK
-
-Observed by AI on 2026-10-07:
-
-While you are away the daemon logs `ERROR: No window events found. Is
-aw-watcher-window running?` every five minutes, since the window watcher
-rightly reports nothing.  Skip the check (or lower it to debug) while the
-AFK state is AFK.
-
 ## `pre-commit install` alone skips the prompt-recording hooks
 
 Noticed in a code review on 2026-11-10:
