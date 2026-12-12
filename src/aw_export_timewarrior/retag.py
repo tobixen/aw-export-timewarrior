@@ -2,6 +2,8 @@
 
 Usage: retag.py [ID[:START]...]
 
+`aw-export-timewarrior retag` does the same for a time range, see `retag_range`.
+
 Without arguments it walks @START up to (not including) @STOP from the
 environment.  Ids are relative and shift up whenever an interval is recorded,
 so a caller that read them earlier should pass the interval's start stamp as
@@ -17,6 +19,8 @@ import os
 import subprocess
 import sys
 from collections.abc import Iterable
+from datetime import datetime
+from typing import Any
 
 from aw_export_timewarrior.main import retag_by_rules
 from aw_export_timewarrior.timew_tracker import TimewTracker
@@ -55,10 +59,53 @@ def locate(target: Target) -> tuple[int, dict] | None:
     return None
 
 
-def main(targets: Iterable[Target]) -> int:
+def changed_by_rules(tags: set[str], cfg: dict[str, Any] | None) -> bool:
+    """Whether an interval needs a visit: the rules change its tags, or fail on them."""
+    try:
+        return retag_by_rules(tags, cfg) != tags
+    except Exception:
+        return True  # main() runs into the same error, and reports it
+
+
+def retag_range(
+    start: datetime,
+    end: datetime,
+    tags: Iterable[str] = (),
+    cfg: dict[str, Any] | None = None,
+    dry_run: bool = False,
+) -> int:
+    """Re-apply the retag rules to the intervals overlapping a time range.
+
+    Only intervals carrying all of `tags` are considered.  An interval partly
+    inside the range is retagged as a whole.  Returns main()'s exit code.
+    """
+    wanted = set(tags)
+    selected = [
+        i
+        for i in TimewTracker(hide_output=True).get_intervals(start, end)
+        # get_intervals() may include intervals merely touching the range
+        if i["start"] < end and (i["end"] is None or i["end"] > start) and wanted <= i["tags"]
+    ]
+    # Looking up an interval by id is slow on a big database, so weed out
+    # those the rules leave alone (most of them) first.
+    targets: list[Target] = [
+        (i["id"], i["start"].strftime("%Y%m%dT%H%M%SZ"))
+        for i in selected
+        if changed_by_rules(i["tags"], cfg)
+    ]
+    print(f"{len(selected)} interval(s) selected, {len(targets)} to retag", file=sys.stderr)
+    return main(targets, cfg=cfg, dry_run=dry_run)
+
+
+def main(
+    targets: Iterable[Target], cfg: dict[str, Any] | None = None, dry_run: bool = False
+) -> int:
     """Re-apply the retag rules to the given timew intervals.
 
-    Returns 1 if any interval could not be found or the rules failed on it.
+    With `dry_run` the changes are printed, but not made.
+
+    Returns 1 if any interval could not be found or written, or the rules
+    failed on it.
     The rest are still walked, but the caller has to be able to tell the run
     was incomplete.
     """
@@ -73,9 +120,9 @@ def main(targets: Iterable[Target]) -> int:
             failures += 1
             continue
         i, timew_data = found
-        source_tags = set(timew_data["tags"])
+        source_tags = set(timew_data.get("tags", []))
         try:
-            new_tags = retag_by_rules(source_tags)
+            new_tags = retag_by_rules(source_tags, cfg)
         except Exception as e:
             logger.warning("Failed to apply retag rules to %s: %s", source_tags, e)
             print(f"@{i}: error retagging {sorted(source_tags)}: {e}")
@@ -86,7 +133,13 @@ def main(targets: Iterable[Target]) -> int:
             changes = [f"+{t}" for t in sorted(new_tags - source_tags)]
             changes += [f"-{t}" for t in sorted(source_tags - new_tags)]
             print(f"@{i}: {' '.join(changes)}")
-            tracker.retag_interval_by_id(i, new_tags)
+            if dry_run:
+                continue
+            try:
+                tracker.retag_interval_by_id(i, new_tags)
+            except RuntimeError as e:
+                print(f"@{i}: {e}")
+                failures += 1
     if failures:
         print(f"{failures} interval(s) could not be retagged.", file=sys.stderr)
         return 1

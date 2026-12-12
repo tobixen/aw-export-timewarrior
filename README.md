@@ -162,6 +162,7 @@ tags = ["4WORK", "$1"]
 | `diff` | Compare and generate correction commands |
 | `report` | Show activity report with tags |
 | `analyze` | Analyze events without exporting |
+| `retag` | Re-apply the `[tags.*]` rules to intervals already in TimeWarrior |
 | `timeline` | Show side-by-side ActivityWatch vs TimeWarrior |
 | `validate` | Validate configuration file |
 

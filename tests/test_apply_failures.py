@@ -86,12 +86,12 @@ class TestRetagScript:
         return code, tracker
 
     def test_clean_run_exits_zero(self) -> None:
-        code, tracker = self.run({1: ["a"], 2: ["b"]}, lambda tags: tags | {"x"})
+        code, tracker = self.run({1: ["a"], 2: ["b"]}, lambda tags, cfg: tags | {"x"})
         assert code == 0
         assert tracker.retag_interval_by_id.call_count == 2
 
     def test_rule_error_exits_nonzero_but_finishes_the_range(self) -> None:
-        def rules(tags):
+        def rules(tags, cfg):
             if "bad" in tags:
                 raise ValueError("broken rule")
             return tags | {"x"}
@@ -99,6 +99,19 @@ class TestRetagScript:
         code, tracker = self.run({1: ["bad"], 2: ["b"]}, rules)
         assert code == 1
         tracker.retag_interval_by_id.assert_called_once_with(2, {"b", "x"})
+
+    def test_failed_write_exits_nonzero_but_finishes_the_range(self) -> None:
+        tracker = mock.Mock()
+        tracker.retag_interval_by_id.side_effect = [RuntimeError("db lock"), None]
+        with (
+            mock.patch.object(
+                retag.subprocess, "check_output", return_value=json.dumps({"tags": ["a"]}).encode()
+            ),
+            mock.patch.object(retag, "TimewTracker", return_value=tracker),
+            mock.patch.object(retag, "retag_by_rules", return_value={"a", "x"}),
+        ):
+            assert retag.main([1, 2]) == 1
+        assert tracker.retag_interval_by_id.call_count == 2
 
     def test_explicit_ids_only_changes_reported_no_sleep(self, capsys) -> None:
         """The morning pass hands over just the hand-edited ids.  Only changes
@@ -108,7 +121,7 @@ class TestRetagScript:
         def fake_get(argv):
             return json.dumps({"tags": tags_by_id[int(argv[2].split(".")[2])]}).encode()
 
-        def rules(tags):
+        def rules(tags, cfg):
             return tags | {"~blink"} if tags != {"afk"} else set(tags)
 
         calls = []
@@ -137,7 +150,7 @@ class TestRetagScript:
         with (
             mock.patch.object(retag.subprocess, "check_output", side_effect=fake_get),
             mock.patch.object(retag, "TimewTracker", return_value=tracker),
-            mock.patch.object(retag, "retag_by_rules", side_effect=lambda t: t | {"x"}),
+            mock.patch.object(retag, "retag_by_rules", side_effect=lambda t, cfg: t | {"x"}),
         ):
             code = retag.main(targets)
         return code, tracker

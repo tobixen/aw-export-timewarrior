@@ -62,7 +62,13 @@ def create_exporter_from_args(args: argparse.Namespace, method: str, **overrides
     return Exporter(**kwargs)
 
 
-def add_timespan_arguments(parser):
+def add_timespan_arguments(
+    parser: argparse.ArgumentParser,
+    start_default: str = "midnight today",
+    end_default: str = "now",
+) -> None:
+    """Add --from/--to/--day.  The defaults are only described here, see
+    _handle_start_stop_testdata_from_args() for where they are applied."""
     start_group = parser.add_mutually_exclusive_group()
     start_group.add_argument(
         "--from",
@@ -71,7 +77,7 @@ def add_timespan_arguments(parser):
         "--start",
         dest="start",
         metavar="DATETIME",
-        help="Start time for processing window (defaults to last observed timew tagging timestamp)",
+        help=f"Start of the time range (default: {start_default})",
     )
 
     # End time aliases
@@ -83,10 +89,10 @@ def add_timespan_arguments(parser):
         "--end",
         dest="end",
         metavar="DATETIME",
-        help="End time (continuous mode: runs indefinitely; with --once or --dry-run: defaults to now)",
+        help=f"End of the time range (default: {end_default})",
     )
 
-    start_group.add_argument("--day", metavar="DATE")
+    start_group.add_argument("--day", metavar="DATE", help="A whole day, midnight to midnight")
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -101,6 +107,7 @@ Subcommands:
   analyze   Analyze events and show unmatched activities
   export    Export ActivityWatch data to file
   report    Generate detailed activity report
+  retag     Re-apply the [tags.*] rules to intervals already in TimeWarrior
   validate  Validate configuration file
 
 Examples:
@@ -212,7 +219,11 @@ Examples:
     )
 
     # time aliases
-    add_timespan_arguments(sync_parser)
+    add_timespan_arguments(
+        sync_parser,
+        start_default="last observed timew tagging timestamp",
+        end_default="none, runs indefinitely; now with --once",
+    )
 
     sync_parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose output")
     sync_parser.add_argument(
@@ -387,6 +398,41 @@ Examples:
         help="Exclude events shorter than SECONDS (e.g. 2 to hide sub-2-second window flickers)",
     )
 
+    # ===== RETAG subcommand =====
+    retag_parser = subparsers.add_parser(
+        "retag",
+        help="Re-apply the [tags.*] rules to intervals already in TimeWarrior",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="""
+Re-apply the [tags.*] rules of the configuration to the intervals TimeWarrior
+has in a time range (default: today), e.g. after changing the rules.
+
+ActivityWatch is not consulted; use diff --apply to redo the matching of events.
+An interval partly inside the range is retagged as a whole.  Tags a rule adds
+come back even if they were removed by hand.
+        """,
+        epilog="""
+Examples:
+  # See what the rules would change yesterday
+  %(prog)s --day yesterday --dry-run
+
+  # Only the intervals tagged both 4OSS and caldav
+  %(prog)s --from 2026-12-01 --to 2026-12-08 --tag 4OSS --tag caldav
+        """,
+    )
+    add_timespan_arguments(retag_parser)
+    retag_parser.add_argument(
+        "--tag",
+        action="append",
+        default=[],
+        dest="tags",
+        metavar="TAG",
+        help="Only intervals carrying this tag (repeatable: all of them must be present)",
+    )
+    retag_parser.add_argument(
+        "--dry-run", "-n", action="store_true", help="Show the changes without making them"
+    )
+
     # ===== VALIDATE subcommand =====
     subparsers.add_parser(
         "validate",
@@ -510,6 +556,12 @@ def validate_export_args(args: argparse.Namespace) -> str | None:
 
 def validate_report_args(args: argparse.Namespace) -> str | None:
     """Validate arguments for report subcommand."""
+    # No special validation needed
+    return None
+
+
+def validate_retag_args(args: argparse.Namespace) -> str | None:
+    """Validate arguments for retag subcommand."""
     # No special validation needed
     return None
 
@@ -714,6 +766,29 @@ def run_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_retag(args: argparse.Namespace) -> int:
+    """Execute the retag subcommand."""
+    from . import config as config_module
+    from .retag import retag_range
+
+    if args.config:
+        config_module.load_custom_config(args.config)
+
+    timespan: dict = {}
+    _handle_start_stop_testdata_from_args(args, timespan, "retag")
+    start, end = timespan["start_time"], timespan["end_time"]
+    if start > end:
+        print(f"Error: --from ({start}) is after --to ({end})", file=sys.stderr)
+        return 1
+    return retag_range(
+        start,
+        end,
+        tags=args.tags,
+        cfg=config_module.config,
+        dry_run=args.dry_run,
+    )
+
+
 def run_validate(args: argparse.Namespace) -> int:
     """Execute the validate subcommand."""
     from .config import config, load_custom_config
@@ -762,6 +837,7 @@ def _subcommand_handlers() -> dict[
         "analyze": (validate_analyze_args, run_analyze),
         "export": (validate_export_args, run_export),
         "report": (validate_report_args, run_report),
+        "retag": (validate_retag_args, run_retag),
         "validate": (validate_validate_args, run_validate),
     }
 
