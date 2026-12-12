@@ -1,7 +1,9 @@
 """`aw-export-timewarrior retag`: the retag rules over a time range."""
 
 import json
+import os
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
@@ -159,3 +161,39 @@ def test_help_describes_the_default_range_only(capsys) -> None:
     out = " ".join(capsys.readouterr().out.split())
     assert "default: midnight today" in out
     assert "continuous mode" not in out
+
+
+def test_script_logs_its_use_and_warns(timew_sandbox, tmp_path) -> None:
+    """The log tells whether anything still calls retag.py directly."""
+    timew("track", "2026-01-01T10:00Z", "-", "2026-01-01T11:00Z", "nosuchtag")
+    result = subprocess.run(
+        [sys.executable, retag.__file__, "1"],
+        env=os.environ
+        | {"XDG_DATA_HOME": str(tmp_path / "data"), "XDG_CONFIG_HOME": str(tmp_path / "config")},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "legacy" in result.stderr
+    assert "aw-export-timewarrior retag" in result.stderr
+    assert "time range" in result.stderr  # the subcommand has no id targets
+    log = tmp_path / "data/aw-export-timewarrior/aw-export.json.log"
+    lines = log.read_text().splitlines()
+    assert len(lines) == 1, lines  # the usage line only, not the run's own records
+    assert "retag.py called with ['1']" in lines[0]
+
+
+def test_script_runs_when_its_usage_log_fails(timew_sandbox, tmp_path) -> None:
+    """The usage log is for telemetry: failing to write it must not stop the retagging."""
+    timew("track", "2026-01-01T10:00Z", "-", "2026-01-01T11:00Z", "nosuchtag")
+    blocked = tmp_path / "data"
+    blocked.write_text("a file where the data directory should be")
+    result = subprocess.run(
+        [sys.executable, retag.__file__, "1"],
+        env=os.environ
+        | {"XDG_DATA_HOME": str(blocked), "XDG_CONFIG_HOME": str(tmp_path / "config")},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "legacy" in result.stderr

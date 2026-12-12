@@ -2,7 +2,8 @@
 
 Usage: retag.py [ID[:START]...]
 
-`aw-export-timewarrior retag` does the same for a time range, see `retag_range`.
+Legacy: use `aw-export-timewarrior retag`, which takes a time range, see
+`retag_range`.
 
 Without arguments it walks @START up to (not including) @STOP from the
 environment.  Ids are relative and shift up whenever an interval is recorded,
@@ -147,6 +148,29 @@ def main(
 
 
 if __name__ == "__main__":
+    from aw_export_timewarrior.output import get_default_log_file, setup_logging
+
+    # The exporter's own log, so that it can be checked whether anything still calls this.
+    # Only this one line goes there, and a log that can't be written stops nothing.
+    try:
+        setup_logging(
+            json_format=True,
+            log_level=logging.WARNING,
+            log_file=str(get_default_log_file(json=True)),
+        )
+        logger.warning(
+            "retag.py called with %s, START=%s STOP=%s",
+            sys.argv[1:],
+            os.environ.get("START"),
+            os.environ.get("STOP"),
+        )
+    except OSError as e:
+        print(f"retag.py: could not log its use: {e}", file=sys.stderr)
+    print(
+        "retag.py is legacy and may be removed: `aw-export-timewarrior retag` covers the"
+        " time range use, but takes no interval ids yet",
+        file=sys.stderr,
+    )
     if len(sys.argv) > 1:
         targets: Iterable[Target] = parse_targets(sys.argv[1:])
     else:

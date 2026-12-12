@@ -17,7 +17,7 @@ from pathlib import Path
 
 from .export import load_test_data
 from .main import Exporter
-from .output import setup_logging
+from .output import get_default_log_file, setup_logging
 from .utils import parse_datetime
 
 
@@ -449,27 +449,6 @@ Examples:
     )
 
     return parser
-
-
-def get_default_log_file(json: bool) -> Path:
-    """
-    Get the default log file path.
-
-    Returns:
-        Path to the default log file in the user's data directory
-    """
-    # Use XDG_DATA_HOME or fallback to ~/.local/share
-    import os
-
-    data_home = os.environ.get("XDG_DATA_HOME")
-    data_dir = Path(data_home) if data_home else Path.home() / ".local" / "share"
-
-    log_dir = data_dir / "aw-export-timewarrior"
-    log_dir.mkdir(parents=True, exist_ok=True)
-
-    json_postfix = ".json" if json else ""
-
-    return log_dir / f"aw-export{json_postfix}.log"
 
 
 def configure_logging(args: argparse.Namespace, subcommand: str) -> None:

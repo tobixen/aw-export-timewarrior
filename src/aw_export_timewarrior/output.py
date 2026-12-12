@@ -2,10 +2,12 @@
 
 import json
 import logging
+import os
 import sys
 from collections import OrderedDict
 from collections.abc import Hashable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from concurrent_log_handler import ConcurrentRotatingFileHandler
 from termcolor import cprint
@@ -152,6 +154,25 @@ class ColoredConsoleHandler(logging.StreamHandler):
             self.flush()
         except Exception:
             self.handleError(record)
+
+
+def get_default_log_file(json: bool) -> Path:
+    """
+    Get the default log file path.
+
+    Returns:
+        Path to the default log file in the user's data directory
+    """
+    # Use XDG_DATA_HOME or fallback to ~/.local/share
+    data_home = os.environ.get("XDG_DATA_HOME")
+    data_dir = Path(data_home) if data_home else Path.home() / ".local" / "share"
+
+    log_dir = data_dir / "aw-export-timewarrior"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    json_postfix = ".json" if json else ""
+
+    return log_dir / f"aw-export{json_postfix}.log"
 
 
 def setup_logging(
