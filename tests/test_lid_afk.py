@@ -1,6 +1,6 @@
 """Integration tests for lid event handling and AFK integration."""
 
-from datetime import UTC
+from datetime import UTC, timedelta
 
 import pytest
 
@@ -31,6 +31,25 @@ def test_lid_closed_forces_afk() -> None:
     # Should have at least one AFK tag in the tracking
     afk_found = any("afk" in cmd for cmd in start_commands)
     assert afk_found, "Expected AFK tracking when lid is closed"
+
+
+def test_locked_screen_forces_afk() -> None:
+    """A locked screen is AFK, like a closed lid, even where the AFK watcher says not-afk."""
+    builder = FixtureDataBuilder()
+    start = builder.current_time
+    data = (
+        builder.add_window_event("vscode", "main.py", 1800)
+        .add_afk_event("not-afk", 1800, timestamp=start)
+        .add_lock_event("locked", 900, timestamp=start + timedelta(seconds=600))
+        .build()
+    )
+
+    exporter = Exporter(test_data=data, dry_run=True, enable_assert=False)
+    exporter.tick(process_all=True)
+
+    locked_at = start + timedelta(seconds=900)
+    tags = next(i.tags for i in exporter.get_suggested_intervals() if i.start <= locked_at < i.end)
+    assert "afk" in tags, "Expected AFK while locked"
 
 
 def test_short_lid_cycle_ignored() -> None:

@@ -14,6 +14,7 @@ During the last few days I've done a full code review utilizing Claude Fable - i
 (Changelog entries for v1.0.0 and v1.0.1 have been skipped - a broken test was found only when running tests on GitHub, and it was found that the auto-publish hook pushed things to pypi despite the test failure)
 
 ### Added
+- A locked screen counts as AFK, like a closed lid, when aw-watcher-lid records it (its `lock_state` field, new in aw-watcher-lid after v0.1.2).
 - `retag` subcommand: re-apply the `[tags.*]` rules to the intervals TimeWarrior has in a time range, e.g. `aw-export-timewarrior retag --from 2026-12-01 --to 2026-12-08 --tag caldav --dry-run`.
 - Systemd service: a desktop notification (`misc/aw-export-timewarrior-notify.service`, via `OnFailure=`) when the exporter fails, and restart backoff from 30s to 10min.  A config typo previously left the service silently crash-looping.
 - `[lists]` config section for reusable named lists, referenced as `@name` in list fields (`tags`, `app_names`, `source_tags`, ...) and in regexp fields (`url_regexp`, `title_regexp`, `path_regexp`, ...), where a reference expands to a non-capturing alternation `(?:item1|item2|...)`. Supersedes `[app_groups]`, which remains as an alias.

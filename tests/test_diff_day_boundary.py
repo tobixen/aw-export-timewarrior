@@ -158,7 +158,7 @@ def test_batch_sync_records_afk_period_opening_the_range(tmp_path, clipping_serv
     assert {"afk", "bedtime"} <= first.tags
 
 
-def _suspended_night(tmp_path: Path, lid_watcher: bool = True) -> Path:
+def _suspended_night(tmp_path: Path, lid_watcher: bool = True, locked: bool = False) -> Path:
     """A night known only from the lid watcher: a suspend from 22:30 to 02:31.
 
     The afk watcher records nothing while suspended.  The answer has three
@@ -169,7 +169,10 @@ def _suspended_night(tmp_path: Path, lid_watcher: bool = True) -> Path:
     builder.add_window_event("Code", "main.py", 5400)
     builder.add_afk_event("not-afk", 5400)
     suspend_start = datetime(2025, 1, 1, 22, 30, tzinfo=UTC)
-    if lid_watcher:
+    if lid_watcher and locked:
+        # The same night with the screen locked instead of suspended
+        builder.add_lock_event("locked", timedelta(hours=4, minutes=1), timestamp=suspend_start)
+    elif lid_watcher:
         builder.add_suspend_event(
             "suspended", timedelta(hours=4, minutes=1), timestamp=suspend_start
         )
@@ -213,6 +216,15 @@ def test_diff_range_widened_to_suspend_crossing_its_end(tmp_path, clipping_serve
 
     assert {"afk", "tea"} <= tags_at(datetime(2025, 1, 2, 2, 4, tzinfo=UTC))
     assert {"afk", "bedtime"} <= tags_at(datetime(2025, 1, 2, 2, 20, tzinfo=UTC))
+
+
+def test_diff_range_widened_to_lock_crossing_its_end(tmp_path, clipping_server) -> None:
+    """A locked screen is an AFK period like a suspend."""
+    args = _diff_args(_suspended_night(tmp_path, locked=True))
+    args.start, args.end = (DAY_START - timedelta(days=1)).isoformat(), DAY_START.isoformat()
+    exporter = create_diff_exporter(args)
+
+    assert exporter.end_time >= datetime(2025, 1, 2, 2, 31, tzinfo=UTC)
 
 
 def test_diff_range_widened_along_touching_answers(tmp_path, clipping_server) -> None:

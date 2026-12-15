@@ -514,6 +514,43 @@ class FixtureDataBuilder:
 
         return self
 
+    def add_lock_event(
+        self, lock_state: str, duration: int | timedelta, timestamp: datetime | None = None
+    ) -> "FixtureDataBuilder":
+        """
+        Add a screen lock event, as aw-watcher-lid records it.
+
+        Args:
+            lock_state: "locked" or "unlocked"
+            duration: Duration in seconds or timedelta
+            timestamp: Event timestamp (uses current_time if not specified)
+
+        Returns:
+            Self for chaining
+        """
+        if isinstance(duration, int):
+            duration = timedelta(seconds=duration)
+
+        event_time = timestamp or self.current_time
+        event = {
+            "id": len(self.events["aw-watcher-lid_test"]) + 1,
+            "timestamp": event_time.isoformat(),
+            "duration": duration.total_seconds(),
+            "data": {
+                "status": "system-afk" if lock_state == "locked" else "not-afk",
+                "lid_state": None,
+                "suspend_state": None,
+                "lock_state": lock_state,
+                "boot_gap": False,
+                "event_source": "lock",
+            },
+        }
+
+        self.events["aw-watcher-lid_test"].append(event)
+        self.current_time = event_time + duration
+
+        return self
+
     def add_boot_gap_event(
         self, duration: int | timedelta, timestamp: datetime | None = None
     ) -> "FixtureDataBuilder":

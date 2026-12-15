@@ -27,8 +27,8 @@ def overlapping_event_bounds(
     """Widen [start, end] to the whole afk-status and ask-away events crossing its edges.
 
     Both statuses count: a work session crossing midnight is taken in whole
-    as well as a night away.  So do the lid watcher's closed-lid and suspend
-    periods, which the pipeline merges into the AFK periods: the afk watcher
+    as well as a night away.  So do the lid watcher's closed-lid, locked-screen
+    and suspend periods, which the pipeline merges into the AFK periods: the afk watcher
     records nothing during a suspend, and without them a night's later
     afk-prompt answers are never fetched.  Boot gaps do not count; they may
     run on all day.  The lid periods count even where the pipeline is set to
@@ -68,6 +68,7 @@ def overlapping_event_bounds(
                 if (
                     e["data"].get("lid_state") == "closed"
                     or e["data"].get("suspend_state") == "suspended"
+                    or e["data"].get("lock_state") == "locked"
                 )
                 and not e["data"].get("boot_gap", False)
             ]
@@ -551,10 +552,11 @@ class EventPipeline:
         for event in lid_events:
             data = event["data"]
 
-            # Determine AFK status based on lid/suspend/boot state
+            # Determine AFK status based on lid/suspend/lock/boot state
             if (
                 data.get("lid_state") == "closed"
                 or data.get("suspend_state") == "suspended"
+                or data.get("lock_state") == "locked"
                 or data.get("boot_gap", False)
             ):
                 status = "afk"
@@ -609,7 +611,7 @@ class EventPipeline:
     def _resolve_event_conflicts(self, afk_events: list, priority_events: list) -> list:
         """Remove or trim AFK events that conflict with higher-priority lid events.
 
-        Only removes/trims AFK events when the lid event indicates AFK (closed/suspended)
+        Only removes/trims AFK events when the lid event indicates AFK (closed/suspended/locked)
         and the AFK event indicates activity (not-afk).
 
         Args:
@@ -633,7 +635,7 @@ class EventPipeline:
 
             Only consider it a conflict when:
             1. They have different status, AND
-            2. The priority event indicates AFK (lid closed/suspended)
+            2. The priority event indicates AFK (lid closed/suspended/screen locked)
             """
             afk_status = afk_event["data"]["status"]
             priority_status = priority_event["data"]["status"]
