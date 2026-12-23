@@ -2093,8 +2093,11 @@ class Exporter:
             _had_completed = getattr(self, "_last_tick_had_completed_events", True)
             if _elapsed >= 10.0 or _had_completed:
                 _cache_start = (self.state.last_tick or _now) - CACHE_LOOKBACK_BUFFER
+                # Whole status events: an AFK period or an answer longer than
+                # the lookback would otherwise seem to start at _cache_start.
                 self.event_fetcher.reset_cache(
-                    new_range=(_cache_start, _now + CACHE_LOOKAHEAD_MARGIN)
+                    new_range=(_cache_start, _now + CACHE_LOOKAHEAD_MARGIN),
+                    whole_status_events=True,
                 )
                 self._last_cache_rebuild: datetime = _now
 

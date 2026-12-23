@@ -94,10 +94,15 @@ class EventFetcher:
         self._events_cache: dict[str, tuple[list[tuple], list[datetime]]] = (
             {} if cache_range else {}
         )
+        self._whole_status_events = False
 
         self._init_bucket_mappings()
 
-    def reset_cache(self, new_range: tuple[datetime, datetime] | None = None) -> None:
+    def reset_cache(
+        self,
+        new_range: tuple[datetime, datetime] | None = None,
+        whole_status_events: bool = False,
+    ) -> None:
         """Clear the event cache and optionally set a new cache range.
 
         Use this to invalidate cached data (e.g. after a sleep cycle in rolling
@@ -108,9 +113,12 @@ class EventFetcher:
         Args:
             new_range: Optional new (start, end) cache window.  If None, caching
                 is disabled until ``reset_cache`` is called again with a range.
+            whole_status_events: Cache afk, lid and afk-prompt events crossing
+                the start of the range in whole; aw-server clips them to it.
         """
         self._events_cache.clear()
         self._cache_range = new_range
+        self._whole_status_events = whole_status_events
 
     def _init_bucket_mappings(self) -> None:
         """Create lookup structures for bucket access."""
@@ -169,12 +177,32 @@ class EventFetcher:
                         cache_end,
                     )
                     raw_events = self.aw.get_events(bucket_id, start=cache_start, end=cache_end)
+                    if self._whole_status_events and bucket_id in (
+                        self.get_afk_bucket(),
+                        self.get_lid_bucket(),
+                        self.get_afk_prompt_bucket(),
+                    ):
+                        raw_events = self._unclip_events(bucket_id, raw_events, cache_start)
                     self._events_cache[bucket_id] = self._prepare_cached_events(raw_events)
                 return self._filter_events_in_range(self._events_cache[bucket_id], start, end)
             return self.aw.get_events(bucket_id, start=start, end=end)
         else:
             # Test data path
             return self._get_events_from_test_data(bucket_id, start, end)
+
+    def _unclip_events(self, bucket_id: str, events: list, range_start: datetime) -> list:
+        """Replace events aw-server clipped at range_start by the whole events.
+
+        Fetched one by one, by id: only the events crossing range_start need it.
+        The Python aw-server rounds the start of a query down to milliseconds.
+        """
+        rounding = timedelta(milliseconds=1)
+        return [
+            (self.aw.get_event(bucket_id, event["id"]) or event)
+            if timedelta(0) <= range_start - normalize_timestamp(event["timestamp"]) <= rounding
+            else event
+            for event in events
+        ]
 
     def _prepare_cached_events(self, events: list) -> tuple[list[tuple], list[datetime]]:
         """Normalize timestamps once and sort by start, for efficient repeated filtering.

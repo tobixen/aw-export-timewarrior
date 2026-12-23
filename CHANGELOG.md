@@ -25,6 +25,7 @@ During the last few days I've done a full code review utilizing Claude Fable - i
 - The git branch recorded by aw-watcher-tmux (`git_branch`) and aw-watcher-emacs (`branch`) is added as a `branch:<name>` tag whenever a tmux or editor rule matches, so `[tags.*]` rules can map branches onto projects or issues. The watchers' `unknown` placeholder is ignored. Intervals exported before this change lack the tag, so `diff` shows them as differing and `diff --apply` over those days adds it.
 
 ### Fixed
+- The sync daemon no longer starts an afk-prompt answer half an hour before you came back when the absence was longer than that; it now starts where the absence does.  The rest used to stay plain `afk`.
 - The sync daemon no longer logs `No window events found. Is aw-watcher-window running?` (or that window events are stale) every five minutes while you are away from the keyboard, when the window watcher rightly reports nothing.
 - The AFK interval (an afk-prompt answer's tags, or plain `afk`) now ends when you come back to the keyboard, also when the first few minutes back are spent in windows no rule matches.  What follows, `UNKNOWN` or a task, now starts at your return.  The AFK interval used to run on into that time, for several minutes.
 - `diff --show-commands`/`--apply` no longer suggests an interval ending before it starts, or one under a second long, which rounds to an empty one; `timew track` refused them, stopping `--apply` half way.
