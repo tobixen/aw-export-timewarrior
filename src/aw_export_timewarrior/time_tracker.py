@@ -10,7 +10,7 @@ pluggable backends selected by user configuration.
 
 import sys
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 
@@ -22,6 +22,14 @@ class ProtectedIntervalError(RuntimeError):
     the offending state lives in the tracking database and survives a restart,
     so an exit here is an unrecoverable crash loop, not a retry.
     """
+
+
+def is_exporter_owned(tags: set[str]) -> bool:
+    """Whether an interval with these tags is the exporter's to change.
+
+    It marks its own with '~aw'; the user claims one of them with 'override'.
+    """
+    return "~aw" in tags and "override" not in tags
 
 
 class TimeTracker(ABC):
@@ -85,15 +93,31 @@ class TimeTracker(ABC):
         pass
 
     @abstractmethod
-    def track_interval(self, start: datetime, end: datetime, tags: set[str]) -> None:
-        """Record a past interval (for diff/fix mode).
+    def track_interval(
+        self, start: datetime, end: datetime, tags: set[str], replace: bool = False
+    ) -> None:
+        """Record a past interval.
 
         Args:
             start: Interval start
             end: Interval end
             tags: Tags for interval
+            replace: Overwrite whatever is there; leaving out the
+                protected_ranges() is up to the caller
         """
         pass
+
+    def protected_ranges(self, start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+        """The time in or at the edge of [start, end] that is not the exporter's to change.
+
+        That is every interval, closed or open, that is_exporter_owned() denies.
+        An open one has no end, given as the last datetime there is.
+        """
+        return [
+            (interval["start"], interval.get("end") or datetime.max.replace(tzinfo=UTC))
+            for interval in self.get_intervals(start, end)
+            if not is_exporter_owned(interval["tags"])
+        ]
 
 
 class DryRunTracker(TimeTracker):
@@ -203,18 +227,25 @@ class DryRunTracker(TimeTracker):
 
         return filtered
 
-    def track_interval(self, start: datetime, end: datetime, tags: set[str]) -> None:
+    def track_interval(
+        self, start: datetime, end: datetime, tags: set[str], replace: bool = False
+    ) -> None:
         """Record a simulated past interval.
 
         Args:
             start: Interval start
             end: Interval end
             tags: Tags for interval
+            replace: Capture the command with the hint to replace what is there
         """
         if self.capture_commands is not None:
             start_str = start.astimezone().strftime("%Y-%m-%dT%H:%M:%S")
             end_str = end.astimezone().strftime("%Y-%m-%dT%H:%M:%S")
-            self.capture_commands.append(["timew", "track", start_str, "-", end_str] + sorted(tags))
+            self.capture_commands.append(
+                ["timew", "track", start_str, "-", end_str]
+                + sorted(tags)
+                + ([":adjust"] if replace else [])
+            )
 
         self.intervals.append({"start": start, "end": end, "tags": tags})
         print(f"DRY RUN: Would track {tags} from {start} to {end}", file=sys.stderr)

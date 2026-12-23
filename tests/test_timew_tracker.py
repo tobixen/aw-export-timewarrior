@@ -210,8 +210,8 @@ class TestStartTracking:
         assert "coding" in cmd
         assert "python" in cmd
         assert "work" in cmd
-        # Check time format (will be in local time)
-        assert any("2025-01-01" in arg for arg in cmd)
+        # In UTC, never ambiguous
+        assert "20250101T120000Z" in cmd
 
     def test_start_tracking_uses_adjust_hint(self) -> None:
         """start_tracking must pass the :adjust hint.

@@ -35,7 +35,7 @@ class FakeFetcher:
         if lid_events is not None:
             self.events["aw-watcher-lid_test"] = lid_events
 
-    def get_events(self, bucket_id: str, start=None, end=None) -> list[dict]:
+    def get_events(self, bucket_id: str, start=None, end=None, use_cache=True) -> list[dict]:
         return [dict(e, data=dict(e["data"])) for e in self.events[bucket_id]]
 
     def get_lid_bucket(self) -> str | None:

@@ -15,8 +15,8 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from .time_tracker import ProtectedIntervalError, TimeTracker
-from .utils import effective_end, ts2str
+from .time_tracker import ProtectedIntervalError, TimeTracker, is_exporter_owned
+from .utils import effective_end, ts2str, ts2timew
 
 
 class TimewTracker(TimeTracker):
@@ -204,13 +204,14 @@ class TimewTracker(TimeTracker):
                 f"hand (e.g. `timew stop`, or retag it '~aw') if the exporter "
                 f"should own that time."
             )
-        # Convert to local time for timew.
         next_start = self._next_closed_interval_start(start_time, intervals)
         if next_start is None:
-            args = ["start"] + sorted(tags) + [ts2str(start_time), ":adjust"]
+            args = ["start"] + sorted(tags) + [ts2timew(start_time), ":adjust"]
         else:
             args = (
-                ["track", ts2str(start_time), "-", ts2str(next_start)] + sorted(tags) + [":adjust"]
+                ["track", ts2timew(start_time), "-", ts2timew(next_start)]
+                + sorted(tags)
+                + [":adjust"]
             )
         self._run_timew(args)
 
@@ -278,8 +279,8 @@ class TimewTracker(TimeTracker):
 
         `:adjust` on `start` overwrites every interval whose end falls after
         ``start_time``.  The exporter owns intervals tagged '~aw' (the same
-        ownership discriminator compare.py uses) and may freely overwrite them;
-        a foreign (non-'~aw') interval must never be destroyed.  Return the
+        ownership discriminator compare.py uses) but not 'override', and may
+        freely overwrite them; any other (foreign) interval must never be destroyed.  Return the
         first such interval, or ``None`` when the start is safe.
 
         The distinction the user asked for is historic vs. current:
@@ -302,7 +303,7 @@ class TimewTracker(TimeTracker):
         if intervals is None:
             intervals = self._overlap_probe(start_time)
         for interval in intervals:
-            if "~aw" in interval["tags"]:
+            if is_exporter_owned(interval["tags"]):
                 # Exporter-owned -- safe to clip, and never deleted wholesale
                 # (see _next_closed_interval_start).
                 continue
@@ -370,8 +371,8 @@ class TimewTracker(TimeTracker):
         Returns:
             List of intervals with 'start', 'end', 'tags', 'id'
         """
-        start_str = ts2str(start)
-        end_str = ts2str(end)
+        start_str = ts2timew(start)
+        end_str = ts2timew(end)
 
         # Ask timew to narrow the export itself, so we don't parse the entire
         # (potentially huge, ever-growing) database on every call. Older timew
@@ -445,18 +446,25 @@ class TimewTracker(TimeTracker):
             # timew export failed
             raise RuntimeError(f"Failed to fetch TimeWarrior intervals: {e}") from e
 
-    def track_interval(self, start: datetime, end: datetime, tags: set[str]) -> None:
+    def track_interval(
+        self, start: datetime, end: datetime, tags: set[str], replace: bool = False
+    ) -> None:
         """Record a past interval in TimeWarrior.
 
         Args:
             start: Interval start
             end: Interval end
             tags: Tags for interval
+            replace: Overwrite whatever is there; leaving out the
+                protected_ranges() is up to the caller.  An open interval
+                reaching past the end goes on after it.
         """
         # Format times for timew track command
-        start_str = ts2str(start)
-        end_str = ts2str(end)
+        start_str = ts2timew(start)
+        end_str = ts2timew(end)
 
         args = ["track", start_str, "-", end_str] + sorted(tags)
+        if replace:
+            args.append(":adjust")
 
         self._run_timew(args)

@@ -29,6 +29,8 @@ correctly removes the conflicting window events.
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from tests.conftest import FixtureDataBuilder
 
 # ---------------------------------------------------------------------------
@@ -76,7 +78,7 @@ def test_extend_afk_to_ask_away_start_basic():
     ask_away = _make_ask_away_event(BASE, 480)  # T=0 .. T=480
     afk_event = _make_afk_event(BASE + timedelta(seconds=120), 360)  # T=120 .. T=480
 
-    result = pipeline._extend_afk_events_to_ask_away_start([afk_event], [ask_away])
+    result = pipeline._extend_afk_events_to_ask_away_start([afk_event], [ask_away], [])
 
     assert len(result) == 1
     assert result[0]["timestamp"] == BASE  # extended back to ask-away start
@@ -88,7 +90,7 @@ def test_extend_afk_no_ask_away_unchanged():
     pipeline = _make_pipeline()
     afk_event = _make_afk_event(BASE + timedelta(seconds=120), 360)
 
-    result = pipeline._extend_afk_events_to_ask_away_start([afk_event], [])
+    result = pipeline._extend_afk_events_to_ask_away_start([afk_event], [], [])
 
     assert result[0]["timestamp"] == BASE + timedelta(seconds=120)
     assert result[0]["duration"] == timedelta(seconds=360)
@@ -100,7 +102,7 @@ def test_extend_afk_not_afk_status_unchanged():
     not_afk = _make_afk_event(BASE + timedelta(seconds=120), 360, status="not-afk")
     ask_away = _make_ask_away_event(BASE, 480)
 
-    result = pipeline._extend_afk_events_to_ask_away_start([not_afk], [ask_away])
+    result = pipeline._extend_afk_events_to_ask_away_start([not_afk], [ask_away], [])
 
     # not-afk event should be untouched
     assert result[0]["timestamp"] == BASE + timedelta(seconds=120)
@@ -113,7 +115,7 @@ def test_extend_afk_ask_away_after_afk_unchanged():
     afk_event = _make_afk_event(BASE, 300)  # T=0..T=300
     ask_away = _make_ask_away_event(BASE + timedelta(seconds=350), 150)  # T=350..T=500 (after AFK)
 
-    result = pipeline._extend_afk_events_to_ask_away_start([afk_event], [ask_away])
+    result = pipeline._extend_afk_events_to_ask_away_start([afk_event], [ask_away], [])
 
     assert result[0]["timestamp"] == BASE
     assert result[0]["duration"] == timedelta(seconds=300)
@@ -209,7 +211,14 @@ def test_window_events_in_countdown_excluded_from_ask_away_period():
     assert len(terminal_after_return) >= 1, "Expected terminal activity after user returned"
 
 
-def test_afk_event_in_pipeline_output_reflects_extended_span():
+@pytest.mark.parametrize(
+    "at_keyboard, afk_from",
+    [
+        (60, 0),  # too short to be recorded: the answer covers it
+        (120, 120),  # an answer does not take work long enough to be recorded
+    ],
+)
+def test_afk_event_in_pipeline_output_reflects_extended_span(at_keyboard, afk_from):
     """The AFK event fetch_and_prepare_events() returns must be the extended one.
 
     Regression test (CODE_REVIEW_2026-07.md #8, event_pipeline.py): in
@@ -228,7 +237,7 @@ def test_afk_event_in_pipeline_output_reflects_extended_span():
     start = datetime(2025, 3, 26, 10, 0, 0, tzinfo=UTC)
 
     builder = FixtureDataBuilder(start_time=start)
-    builder.add_afk_event("not-afk", 120, timestamp=start)
+    builder.add_afk_event("not-afk", at_keyboard, timestamp=start)
     builder.add_window_event("foot", "bash", 300, timestamp=start)
     builder.add_afk_event("afk", 300, timestamp=start + timedelta(seconds=300))
     builder.add_ask_away_event("reading", 600, timestamp=start)
@@ -254,8 +263,8 @@ def test_afk_event_in_pipeline_output_reflects_extended_span():
     assert afk_events, "expected at least one afk-status event in the pipeline output"
 
     afk_start = min(e["timestamp"] for e in afk_events)
-    assert afk_start <= start, (
+    assert afk_start == start + timedelta(seconds=afk_from), (
         f"AFK event in pipeline output starts at {afk_start}, but the ask-away "
         f"event starts at {start} -- the AFK event should be extended back to "
-        "cover the countdown gap, not left at its original (shorter) span."
+        "cover the countdown gap, up to the last recordable keyboard input."
     )

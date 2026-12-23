@@ -276,7 +276,7 @@ class TestOwnHistoryPreserved:
         assert "-" in cmd, f"expected a start - end range, got: {cmd}"
         assert cmd[-1] == ":adjust"
         # The range must end where the existing interval begins.
-        assert cmd[cmd.index("-") + 1].startswith("2026-07-14T"), cmd
+        assert cmd[cmd.index("-") + 1] == "20260714T090000Z", cmd
 
     def test_open_ended_start_when_nothing_follows(self) -> None:
         """The ordinary live case is unchanged: open-ended `start ... :adjust`."""
@@ -347,3 +347,20 @@ class TestRefusalIsRecoverable:
         exporter.ensure_tag_exported({"4work", "programming"}, event)
 
         exporter.tracker.start_tracking.assert_called_once()
+
+
+@pytest.mark.parametrize("command", ["start", "track"])
+def test_override_is_protected_with_the_exporters_own_tag(timew_sandbox: str, command) -> None:
+    """An interval tagged 'override' is the user's, '~aw' or not."""
+    times = ["2026-09-10T10:00:00"]
+    if command == "track":
+        times += ["-", "2026-09-10T11:00:00"]
+    _timew(command, *times, "override", "~aw")
+    before = _intervals()
+
+    with pytest.raises(ProtectedIntervalError):
+        TimewTracker(hide_output=True).start_tracking(
+            {"afk", "~aw"}, datetime(2026, 9, 10, 9).astimezone()
+        )
+
+    assert _intervals() == before

@@ -97,9 +97,32 @@ def get_event_range(event: dict) -> tuple[datetime, datetime]:
     return start, end
 
 
+def subtract_ranges(
+    start: datetime, end: datetime, holes: list[tuple[datetime, datetime]]
+) -> list[tuple[datetime, datetime]]:
+    """The parts of [start, end] that no hole covers, in order."""
+    parts = []
+    for hole_start, hole_end in sorted(holes):
+        if hole_start > start:
+            parts.append((start, min(hole_start, end)))
+        start = max(start, hole_end)
+        if start >= end:
+            return [(s, e) for s, e in parts if s < e]
+    return [(s, e) for s, e in [*parts, (start, end)] if s < e]
+
+
 def ts2str(ts: datetime, format: str = "%FT%H:%M:%S") -> str:
     """Format a datetime as a string in the local timezone."""
     return ts.astimezone().strftime(format)
+
+
+def ts2timew(ts: datetime) -> str:
+    """Format a datetime for a timew command, in UTC.
+
+    Local time without an offset is ambiguous in the hour repeated when
+    daylight saving time ends, and timew then takes the wrong one.
+    """
+    return ts.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
 def ts2strtime(ts: datetime | None) -> str:

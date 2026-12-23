@@ -101,19 +101,6 @@ per-bucket cache range in `EventFetcher.reset_cache`.
 Correctness is not at stake in the other direction: an undersized range loses
 matches, it never invents one.
 
-## The daemon never retags an AFK interval with a late afk-prompt answer
-
-Known issue, observed by AI on 2026-10-07:
-
-The daemon opens a plain `afk ~aw` interval as soon as AFK starts.  The
-afk-prompt answer only lands when the user returns, and the daemon then
-just closes the open interval with `timew start <next>`, so the answer's
-tags are never applied.  Night of 2026-10-06/07: AFK started 01:24:57 and
-`bedtime` was posted at 07:15:32.  At 07:18:41 the daemon recorded
-01:24:57–07:15:34 as `afk ~aw`.  The fix belongs where the AFK interval
-gets closed: look the answer up again before closing it, and retag if
-one has arrived.
-
 ## `pre-commit install` alone skips the prompt-recording hooks
 
 Noticed in a code review on 2026-11-10:
@@ -145,3 +132,28 @@ and `09:00:50 - 09:00:51 bedtime`, apparently where the afk, lid and
 afk-prompt watchers disagree by a few seconds at a boundary.  Not looked
 into; they may want snapping to the neighbouring interval rather than an
 interval of their own.
+
+## `diff --apply` and dry-run give timew ambiguous times when DST ends
+
+Observed by AI on 2026-12-24:
+
+The commands built in `compare.py`, and those the dry-run tracker captures
+and prints for `cli.py`, carry local time without an offset.  In the hour
+that is repeated when daylight saving time ends, timew cannot tell which of
+the two is meant, so `diff --apply` may put an interval an hour off.  Live
+sync passes UTC (`ts2timew()`), which would do here too.
+
+## Live sync can lose a short first piece of a split answer
+
+Observed by AI on 2026-12-24:
+
+The prompt posts the pieces of a split answer one right after the other.
+When live sync looks between two of them, no AFK event covers the absence,
+and the first piece is at most `max_mixed_interval` (four minutes) long, that
+piece is judged alone, found too short to count as AFK, and marked as done.
+Its time stays plain `afk` or the previous task; `diff` still suggests the
+right tags.  Suggested fix: try a dropped piece again when its sibling (the
+same `split_id`, or an answer touching it) arrives.  To reproduce, post the
+second piece a minute later (`posted + 1`) in the `split` case of `_scenario()`
+in `tests/test_live_answer.py`: seed 2 of `test_answers_change_only_time_away`
+then fails.

@@ -9,8 +9,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
 
+from .aw_client import LATE_ANSWER_REACH
 from .output import user_output
-from .utils import get_event_range, normalize_duration, normalize_timestamp
+from .utils import get_event_range, normalize_duration, normalize_timestamp, subtract_ranges
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +164,11 @@ class EventPipeline:
         default_factory=lambda: timedelta(minutes=5), init=False, repr=False
     )
 
+    @property
+    def is_live(self) -> bool:
+        """Whether new events may still arrive in the range."""
+        return self.end_time is None or self.end_time > datetime.now(UTC)
+
     def fetch_and_prepare_events(self) -> tuple[list, dict | None]:
         """Fetch, filter, merge, and sort events from ActivityWatch.
 
@@ -187,7 +193,7 @@ class EventPipeline:
             - completed_events: List of finished events to process
             - current_event: The ongoing event (or None)
         """
-        if self.end_time is not None and self.end_time <= datetime.now(UTC):
+        if not self.is_live:
             return self._fetch_batch_memoized(), None
         return self._run_pipeline()
 
@@ -237,77 +243,19 @@ class EventPipeline:
             Tuple of (completed_events, current_event) as described in
             fetch_and_prepare_events().
         """
-        afk_id = self.event_fetcher.bucket_by_client["aw-watcher-afk"][0]
         window_id = self.event_fetcher.bucket_by_client["aw-watcher-window"][0]
 
-        # Fetch AFK events
-        afk_events = self.event_fetcher.get_events(afk_id, start=self.last_tick, end=self.end_time)
-
-        # Apply workaround if enabled
-        if self.pipeline_config.enable_afk_gap_workaround:
-            afk_events = self._apply_afk_gap_workaround(afk_events)
-
-        # Merge consecutive AFK events with the same status
-        # This combines many short heartbeat events into longer events
-        # so they pass the duration filter below
-        afk_events = self._merge_consecutive_afk_events(afk_events)
-
-        # Filter out short AFK events
-        afk_events = [
-            x
-            for x in afk_events
-            if x["duration"] > timedelta(seconds=self.pipeline_config.max_mixed_interval)
-        ]
-
-        # Fetch lid events if available and enabled
-        lid_events = []
-        if self.pipeline_config.enable_lid_events:
-            lid_bucket = self.event_fetcher.get_lid_bucket()
-            if lid_bucket:
-                lid_events = self.event_fetcher.get_events(
-                    lid_bucket, start=self.last_tick, end=self.end_time
-                )
-
-                # Filter out short lid cycles (except boot gaps)
-                lid_events = [
-                    e
-                    for e in lid_events
-                    if e["duration"] > timedelta(seconds=self.pipeline_config.min_lid_duration)
-                    or e["data"].get("boot_gap", False)
-                ]
-
-                if lid_events:
-                    logger.info(f"Fetched {len(lid_events)} lid events (after filtering)")
-
-        # Merge lid events with AFK events
-        merged_afk_events = self._merge_afk_and_lid_events(afk_events, lid_events)
-
-        # Fetch ask-away events if available
-        ask_away_bucket = self.event_fetcher.get_ask_away_bucket()
-        if ask_away_bucket:
-            ask_away_events = self.event_fetcher.get_events(
-                ask_away_bucket, start=self.last_tick, end=self.end_time
-            )
-            if ask_away_events:
-                logger.info(f"Fetched {len(ask_away_events)} ask-away events")
-                self._ask_away_events = ask_away_events
-            else:
-                self._ask_away_events = []
-        else:
-            self._ask_away_events = []
-
-        # Extend AFK events back to ask-away start before building the combined
-        # stream, so that (a) window heartbeats during the idle-timeout
-        # countdown are removed correctly by the split below, and (b) the AFK
-        # events re-added to the stream by that same split already reflect the
-        # extended span. Extending only *after* building afk_window_events
-        # would split window events against the extended boundary but re-add
-        # the original (shorter) AFK events, leaving the countdown gap
-        # uncovered by any event.
+        # Live sync takes answers from answers_before(), once last_tick is past
+        # them: they come after the time they cover, and what has been recorded
+        # since then cannot be seen from the events after last_tick.
+        self._ask_away_events = (
+            [] if self.is_live else self._fetch_answers(self.last_tick, self.end_time)
+        )
         if self._ask_away_events:
-            merged_afk_events = self._extend_afk_events_to_ask_away_start(
-                merged_afk_events, self._ask_away_events
-            )
+            logger.info(f"Fetched {len(self._ask_away_events)} ask-away events")
+        merged_afk_events = self._prepare_status_events(
+            self.last_tick, self.end_time, self._ask_away_events
+        )
 
         # Fetch window events and merge with AFK events
         window_events = self.event_fetcher.get_events(
@@ -342,6 +290,120 @@ class EventPipeline:
             current_event = afk_window_events[-1] if len(afk_window_events) > 0 else None
             completed_events = afk_window_events[:-1] if len(afk_window_events) > 1 else []
             return completed_events, current_event
+
+    def _fetch_answers(self, start: datetime | None, end: datetime | None) -> list[dict]:
+        """The afk-prompt answers overlapping [start, end]."""
+        bucket = self.event_fetcher.get_ask_away_bucket()
+        return self.event_fetcher.get_events(bucket, start=start, end=end) if bucket else []
+
+    def answers_before(self, end: datetime) -> list[dict]:
+        """The afk-prompt answers to periods in the day before end, in order."""
+        return sorted(
+            (
+                answer
+                # Not up to end: the server would clip an answer reaching past it
+                for answer in self._fetch_answers(end - LATE_ANSWER_REACH, None)
+                if get_event_range(answer)[1] <= end
+            ),
+            key=get_event_range,
+        )
+
+    def answered_afk_periods(self, answers: list[dict]) -> list[tuple[datetime, datetime]]:
+        """The AFK periods in the time answers cover, by the same rules as in a batch run."""
+        ranges = [get_event_range(answer) for answer in answers]
+        # Look a bit wider: aw-server clips events to the range, and an AFK
+        # period cut down to a short answer would be too short to count.
+        margin = timedelta(seconds=2 * self.pipeline_config.max_mixed_interval)
+        events = self._prepare_status_events(
+            min(start for start, _ in ranges) - margin,
+            max(end for _, end in ranges) + margin,
+            answers,
+            use_cache=False,
+        )
+        return [get_event_range(e) for e in events if e["data"].get("status") == "afk"]
+
+    def _prepare_status_events(
+        self,
+        start: datetime | None,
+        end: datetime | None,
+        answers: list[dict],
+        use_cache: bool = True,
+    ) -> list[dict]:
+        """Fetch AFK and lid events, and merge them into one list of status events.
+
+        Args:
+            start: Start of the range to fetch
+            end: End of the range to fetch
+            answers: afk-prompt answers to take as evidence of AFK
+            use_cache: False for a range the event cache may not cover
+        """
+        afk_id = self.event_fetcher.bucket_by_client["aw-watcher-afk"][0]
+
+        # Fetch AFK events
+        afk_events = self.event_fetcher.get_events(
+            afk_id, start=start, end=end, use_cache=use_cache
+        )
+
+        # Apply workaround if enabled
+        if self.pipeline_config.enable_afk_gap_workaround:
+            afk_events = self._apply_afk_gap_workaround(afk_events)
+
+        # Merge consecutive AFK events with the same status
+        # This combines many short heartbeat events into longer events
+        # so they pass the duration filter below
+        afk_events = self._merge_consecutive_afk_events(afk_events)
+
+        # Time with keyboard input is no answer's to take, also where it is
+        # too short for the filter below but long enough to be recorded.
+        at_keyboard = [
+            get_event_range(x)
+            for x in afk_events
+            if x["data"].get("status") == "not-afk"
+            and x["duration"] >= timedelta(seconds=self.pipeline_config.min_recording_interval)
+        ]
+
+        # Filter out short AFK events
+        afk_events = [
+            x
+            for x in afk_events
+            if x["duration"] > timedelta(seconds=self.pipeline_config.max_mixed_interval)
+        ]
+
+        # Fetch lid events if available and enabled
+        lid_events = []
+        if self.pipeline_config.enable_lid_events:
+            lid_bucket = self.event_fetcher.get_lid_bucket()
+            if lid_bucket:
+                lid_events = self.event_fetcher.get_events(
+                    lid_bucket, start=start, end=end, use_cache=use_cache
+                )
+
+                # Filter out short lid cycles (except boot gaps)
+                lid_events = [
+                    e
+                    for e in lid_events
+                    if e["duration"] > timedelta(seconds=self.pipeline_config.min_lid_duration)
+                    or e["data"].get("boot_gap", False)
+                ]
+
+                if lid_events:
+                    logger.info(f"Fetched {len(lid_events)} lid events (after filtering)")
+
+        # Merge lid events with AFK events
+        merged_afk_events = self._merge_afk_and_lid_events(afk_events, lid_events)
+
+        # Extend AFK events back to ask-away start before the caller builds the
+        # combined stream, so that (a) window heartbeats during the idle-timeout
+        # countdown are removed correctly by the split there, and (b) the AFK
+        # events re-added to the stream by that same split already reflect the
+        # extended span. Extending only *after* building afk_window_events
+        # would split window events against the extended boundary but re-add
+        # the original (shorter) AFK events, leaving the countdown gap
+        # uncovered by any event.
+        merged_afk_events = self._extend_afk_events_to_ask_away_start(
+            merged_afk_events, answers, at_keyboard
+        )
+        return self._add_answered_afk(merged_afk_events, answers, at_keyboard)
 
     def get_ask_away_events(self) -> list:
         """Get the ask-away events fetched during the last pipeline run."""
@@ -668,7 +730,10 @@ class EventPipeline:
         return result
 
     def _extend_afk_events_to_ask_away_start(
-        self, afk_events: list[dict], ask_away_events: list[dict]
+        self,
+        afk_events: list[dict],
+        ask_away_events: list[dict],
+        at_keyboard: list[tuple[datetime, datetime]],
     ) -> list[dict]:
         """Extend AFK events backwards to the start of the matching ask-away event.
 
@@ -686,6 +751,8 @@ class EventPipeline:
         Only "afk"-status events are extended; "not-afk" events are untouched.
         An AFK event is matched to an ask-away event when the ask-away start is
         strictly before the AFK event start AND the two intervals overlap.
+        It is extended no further back than to the last keyboard input: an
+        answer may start with an earlier absence, too short to count as AFK.
         """
         if not ask_away_events:
             return afk_events
@@ -719,14 +786,72 @@ class EventPipeline:
                 # satisfies ask_start < afk_start trivially and gets extended
                 # backwards by hours, swallowing all window events in between.
                 if ask_start < afk_start and afk_end > ask_start and ask_end > afk_start:
-                    new_duration = afk_end - ask_start
-                    result[i] = {**afk_event, "timestamp": ask_start, "duration": new_duration}
+                    new_start = max(
+                        [ask_start] + [min(e, afk_start) for s, e in at_keyboard if s < afk_start]
+                    )
+                    new_duration = afk_end - new_start
+                    result[i] = {**afk_event, "timestamp": new_start, "duration": new_duration}
                     logger.debug(
-                        f"Extended AFK event from {afk_start} back to {ask_start} "
+                        f"Extended AFK event from {afk_start} back to {new_start} "
                         f"(ask-away: {ask_start}–{ask_end})"
                     )
                     break  # one ask-away event matches at most one AFK event
 
+        return result
+
+    def _add_answered_afk(
+        self,
+        status_events: list[dict],
+        answers: list[dict],
+        at_keyboard: list[tuple[datetime, datetime]],
+    ) -> list[dict]:
+        """Add AFK periods where an answer is the only evidence of one.
+
+        An afk-prompt answer says the user was away, also when no watcher
+        noticed: the AFK watcher records nothing while the computer is
+        suspended, and the lid watcher may take the lid for open.  Keyboard
+        input of min_recording_interval or more (at_keyboard, from the AFK
+        watcher) still wins over an answer; shorter input, an open
+        lid and windows do not.  Like for any other AFK period, up to
+        max_mixed_interval is not worth an interval.
+        """
+        settled = at_keyboard + [
+            get_event_range(e) for e in status_events if e["data"].get("status") == "afk"
+        ]
+        # Answers may touch (a split) or overlap; count each moment once.
+        away: list[tuple[datetime, datetime]] = []
+        for answer in sorted(answers, key=get_event_range):
+            if not answer["data"].get("message"):
+                continue
+            start, end = get_event_range(answer)
+            if away and start <= away[-1][1]:
+                away[-1] = (away[-1][0], max(away[-1][1], end))
+            else:
+                away.append((start, end))
+        added = [
+            part
+            for start, end in away
+            for part in subtract_ranges(start, end, settled)
+            if part[1] - part[0] > timedelta(seconds=self.pipeline_config.max_mixed_interval)
+        ]
+        if not added:
+            return status_events
+
+        result = []
+        for event in status_events:
+            if event["data"].get("status") == "afk":
+                result.append(event)
+                continue
+            # An open lid would end the added AFK period at its own start.
+            result += [
+                {**event, "timestamp": start, "duration": end - start}
+                for start, end in subtract_ranges(*get_event_range(event), added)
+            ]
+        result += [
+            {"data": {"status": "afk"}, "timestamp": start, "duration": end - start}
+            for start, end in added
+        ]
+        result.sort(key=lambda e: normalize_timestamp(e["timestamp"]))
         return result
 
     def _split_window_events_by_afk(self, events: list[dict], afk_events: list[dict]) -> list[dict]:

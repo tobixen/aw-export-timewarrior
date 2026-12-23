@@ -39,6 +39,11 @@ EVENT_MATCHING_BUFFER_SECONDS = 15
 # cache window shorter than this lookback would make the fallback a no-op.
 FALLBACK_TO_RECENT_LOOKBACK = timedelta(minutes=10)
 
+# How far before the start of a rolling cache afk-prompt answers are cached.
+# An answer is posted after the time it covers, and the first one to a split
+# long absence may cover a time that ended many hours before.
+LATE_ANSWER_REACH = timedelta(days=1)
+
 # Logging threshold: minimum event duration (as multiple of IGNORE_INTERVAL)
 # before we log a warning about missing corresponding events.
 # 4x IGNORE_INTERVAL = 12 seconds by default.
@@ -115,6 +120,7 @@ class EventFetcher:
                 is disabled until ``reset_cache`` is called again with a range.
             whole_status_events: Cache afk, lid and afk-prompt events crossing
                 the start of the range in whole; aw-server clips them to it.
+                afk-prompt answers are cached from LATE_ANSWER_REACH earlier.
         """
         self._events_cache.clear()
         self._cache_range = new_range
@@ -176,6 +182,8 @@ class EventFetcher:
                         cache_start,
                         cache_end,
                     )
+                    if self._whole_status_events and bucket_id == self.get_afk_prompt_bucket():
+                        cache_start -= LATE_ANSWER_REACH
                     raw_events = self.aw.get_events(bucket_id, start=cache_start, end=cache_end)
                     if self._whole_status_events and bucket_id in (
                         self.get_afk_bucket(),

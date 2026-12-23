@@ -22,7 +22,13 @@ from .tag_extractor import (
 )
 from .time_tracker import ProtectedIntervalError
 from .timew_tracker import TimewTracker
-from .utils import parse_datetime, strip_timew_hints, ts2strtime
+from .utils import (
+    get_event_range,
+    parse_datetime,
+    strip_timew_hints,
+    subtract_ranges,
+    ts2strtime,
+)
 
 # Configure structured logging
 logger = logging.getLogger(__name__)
@@ -54,6 +60,15 @@ _WIDEST_SUBEVENT_SEARCH = max(
 )
 CACHE_LOOKBACK_BUFFER = _WIDEST_SUBEVENT_SEARCH + timedelta(minutes=1)  # + margin
 CACHE_LOOKAHEAD_MARGIN = _WIDEST_SUBEVENT_SEARCH + timedelta(minutes=1)  # + margin
+
+
+def _answer_key(answer: dict) -> int | datetime:
+    """What identifies an afk-prompt answer: its id, for lack of one its start.
+
+    The start changes from query to query when aw-server clips the event.
+    """
+    event_id = answer.get("id")
+    return answer["timestamp"] if event_id is None else event_id
 
 
 def parse_message_tags(message: str) -> set[str]:
@@ -206,9 +221,11 @@ class Exporter:
     # ensure_tag_exported), and the tags of the last export.
     _current_interval_forced: bool = field(default=True, init=False, repr=False)
     _last_exported_tags: set = field(default_factory=set, init=False, repr=False)
-    _exported_ask_away_timestamps: set = field(
+    _exported_answers: set = field(
         default_factory=set, init=False, repr=False
-    )  # Timestamps of ask-away events already exported (prevents duplicate exports)
+    )  # _answer_key() of ask-away events already exported (prevents duplicate exports)
+    # Whether answers given before live sync started have been noted as done
+    _old_answers_noted: bool = field(default=False, init=False, repr=False)
     _retagged_interval: tuple[str, frozenset[str]] | None = field(
         default=None, init=False, repr=False
     )  # (start, tags) of the open interval right after retag rules last ran
@@ -739,7 +756,7 @@ class Exporter:
         Args:
             event: The event whose [timestamp, timestamp+duration) range to check
             exclude_exported: If True, skip ask-away events already recorded in
-                self._exported_ask_away_timestamps (used by the "already AFK"
+                self._exported_answers (used by the "already AFK"
                 path in find_next_activity to avoid re-exporting).
         """
         if not getattr(self, "_ask_away_events", None):
@@ -752,7 +769,7 @@ class Exporter:
             for ask in self._ask_away_events
             if ask["timestamp"] < event_end
             and ask["timestamp"] + ask["duration"] > event_start
-            and (not exclude_exported or ask["timestamp"] not in self._exported_ask_away_timestamps)
+            and (not exclude_exported or _answer_key(ask) not in self._exported_answers)
         ]
 
     def _start_unanswered_afk(self, tags: set, start: datetime, end: datetime) -> None:
@@ -788,13 +805,142 @@ class Exporter:
         carried = [
             ask
             for ask in overlapping
-            if ask["timestamp"] < event["timestamp"]
-            and ask["timestamp"] in self._exported_ask_away_timestamps
+            if ask["timestamp"] < event["timestamp"] and _answer_key(ask) in self._exported_answers
         ]
         carried_end = max((ask["timestamp"] + ask["duration"] for ask in carried), default=None)
         if carried_end is None or carried_end >= event["timestamp"] + event["duration"]:
             return [], None
         return carried, carried_end
+
+    def _answer_tags(self, answer: dict) -> set[str]:
+        """The tags of an afk-prompt answer: by the app rules, or its own words."""
+        message = answer["data"].get("message", "")
+        if not message:
+            return set()
+        synthetic_event = {
+            "timestamp": answer["timestamp"],
+            "duration": answer["duration"],
+            "data": {"app": "ask-away", "title": message},
+        }
+        return set(self.tag_extractor.get_app_tags(synthetic_event) or parse_message_tags(message))
+
+    def _export_late_answers(self) -> bool:
+        """Record answers that came once live sync was past the time they cover.
+
+        The prompt only appears on the return to the keyboard, and by the time
+        it is answered the daemon may have recorded the absence as plain afk or,
+        when no watcher noticed it, as whatever was done before.  Answers from
+        before the daemon started are left to `diff`: that time may have been
+        corrected by hand since.
+
+        Returns:
+            True if anything was recorded
+        """
+        passed = self._pipeline.answers_before(self.state.last_tick)
+        late = [a for a in passed if _answer_key(a) not in self._exported_answers]
+        self._exported_answers.update(_answer_key(a) for a in late)
+        if not self._old_answers_noted:
+            self._old_answers_noted = True
+            return False
+        late = [a for a in late if a["data"].get("message")]
+        if not late:
+            return False
+
+        periods = self._pipeline.answered_afk_periods(late)
+        recorded = [self._record_late_answer(answer, periods, passed) for answer in late]
+        return any(recorded)
+
+    def _late_answer_parts(
+        self,
+        answer: dict,
+        periods: list[tuple[datetime, datetime]],
+        known: list[dict],
+    ) -> list[tuple[datetime, datetime]]:
+        """The parts of a late answer that were AFK, one for each AFK period.
+
+        The answer starts with its AFK period if that began up to
+        UNANSWERED_REST_MIN before it and no other answer lies between.
+        """
+        start, end = get_event_range(answer)
+        # Watchers disagree by seconds on an edge.  Activity too short to be
+        # recorded does not part two periods either.
+        merged: list[tuple[datetime, datetime]] = []
+        for afk_start, afk_end in sorted(periods):
+            if merged and afk_start - merged[-1][1] < timedelta(
+                seconds=self.min_recording_interval
+            ):
+                merged[-1] = (merged[-1][0], max(merged[-1][1], afk_end))
+            else:
+                merged.append((afk_start, afk_end))
+
+        parts = []
+        for afk_start, afk_end in merged:
+            if afk_start >= end or afk_end <= start:
+                continue
+            between = any(
+                other_start < start and other_end > afk_start
+                for other_start, other_end in map(get_event_range, known)
+            )
+            if start - afk_start > UNANSWERED_REST_MIN or between:
+                afk_start = max(start, afk_start)
+            parts.append((afk_start, min(end, afk_end)))
+        return parts
+
+    def _record_late_answer(
+        self,
+        answer: dict,
+        periods: list[tuple[datetime, datetime]],
+        known: list[dict],
+    ) -> bool:
+        """Put a late answer in place of what the exporter recorded for its time.
+
+        Only AFK time is replaced, and nothing the exporter does not own.
+
+        Args:
+            answer: The afk-prompt answer
+            periods: The AFK periods around it
+            known: All answers of that time, this one included
+        """
+        # TimeWarrior counts whole seconds, and an interval from X to X
+        # would delete the one starting at X
+        parts = [
+            (start.replace(microsecond=0), end.replace(microsecond=0))
+            for start, end in self._late_answer_parts(answer, periods, known)
+        ]
+        parts = [(start, end) for start, end in parts if start < end]
+        if not parts:
+            return False
+
+        end = parts[-1][1]
+        protected = self.tracker.protected_ranges(parts[0][0], end)
+        parts = [free for part in parts for free in subtract_ranges(*part, protected)]
+        if not parts:
+            self.log(f"Late answer for time tracked by hand, not recorded: {answer}")
+            return False
+
+        afk_tags = self.apply_retag_rules({"afk"}) | {"~aw"}
+        tags = self.apply_retag_rules(afk_tags | self._answer_tags(answer))
+        for part_start, part_end in parts:
+            self.log(f"Late answer for {part_start} - {part_end}: {tags}")
+            self.tracker.track_interval(part_start, part_end, tags, replace=True)
+
+        nothing_since = self.state.last_known_tick is None or self.state.last_known_tick < end
+        if nothing_since and not any(s <= end < e for s, e in protected):
+            # Nothing after the absence is recorded yet, and what has been
+            # counted includes time from before it.  Go on from its end,
+            # as after any AFK period.
+            try:
+                self.tracker.start_tracking(afk_tags, end)
+            except ProtectedIntervalError as e:
+                logger.warning(f"Not exported: {e}")
+            else:
+                self._last_exported_tags = afk_tags
+                self._current_interval_forced = True
+                self.state.set_afk_state(AfkState.AFK)
+                self.state.record_export(start=parts[0][0], end=end, tags=tags, manual=False)
+        if not self.dry_run:
+            self.set_timew_info(self.retag_current_interval())
+        return True
 
     ## TODO: move all dealings with statistics to explicit statistics-handling methods
     def ensure_tag_exported(
@@ -950,24 +1096,10 @@ class Exporter:
         if overlapping_ask_away_events and not use_multi_interval_ask_away:
             # Single non-split answer: fold its tags into this one interval.
             ask_event = overlapping_ask_away_events[0]
-            message = ask_event["data"].get("message", "")
-            if message:
-                synthetic_event = {
-                    "timestamp": event["timestamp"],
-                    "duration": event["duration"],
-                    "data": {"app": "ask-away", "title": message},
-                }
-                message_tags = self.tag_extractor.get_app_tags(synthetic_event)
-                if not message_tags or message_tags is False:
-                    message_tags = parse_message_tags(message)
-                if message_tags:
-                    if isinstance(message_tags, set):
-                        ask_away_tags = message_tags
-                    else:
-                        ask_away_tags = set(message_tags)
+            ask_away_tags = self._answer_tags(ask_event)
             # Mark this ask-away event as exported so the outer loop
             # does not re-export it in a subsequent "already AFK" call.
-            self._exported_ask_away_timestamps.add(ask_event["timestamp"])
+            self._exported_answers.add(_answer_key(ask_event))
 
         # Check if tags are exactly the same as current tags (after rule application)
         # This prevents redundant timew start commands when tags haven't changed
@@ -1011,7 +1143,7 @@ class Exporter:
             # Answers exported by an earlier call for this event are not
             # started again (snapshot: a later answer at the same second of
             # this very call must still be exported).
-            already_exported = set(self._exported_ask_away_timestamps)
+            already_exported = set(self._exported_answers)
 
             # Time before the first answer, after an answer carried in from
             # the previous AFK period, is unanswered too.
@@ -1025,28 +1157,11 @@ class Exporter:
                 message = sub_event["data"].get("message", "")
                 if not message:
                     continue
-                if sub_event["timestamp"] in already_exported:
+                if _answer_key(sub_event) in already_exported:
                     continue
 
-                # Extract tags for this specific activity
-                synthetic_event = {
-                    "timestamp": sub_event["timestamp"],
-                    "duration": sub_event["duration"],
-                    "data": {"app": "ask-away", "title": message},
-                }
-                message_tags = self.tag_extractor.get_app_tags(synthetic_event)
-
-                # If no rules matched, use the message text directly as tags
-                if not message_tags or message_tags is False:
-                    message_tags = parse_message_tags(message)
-
-                # Combine with base tags
-                sub_tags = tags | {"~aw"}
-                if message_tags:
-                    if isinstance(message_tags, set):
-                        sub_tags = sub_tags | message_tags
-                    else:
-                        sub_tags = sub_tags | set(message_tags)
+                # The tags for this specific activity
+                sub_tags = tags | {"~aw"} | self._answer_tags(sub_event)
 
                 # Start tracking for this activity with its specific timestamp
                 sub_since = sub_event["timestamp"]
@@ -1062,7 +1177,7 @@ class Exporter:
                     # offending interval is still there on the next restart.
                     logger.warning(f"  Not exported: {e}")
                     continue
-                self._exported_ask_away_timestamps.add(sub_event["timestamp"])
+                self._exported_answers.add(_answer_key(sub_event))
 
                 # Update state after each answer (simulate sequential tracking)
                 if not self.dry_run:
@@ -1580,8 +1695,9 @@ class Exporter:
         if (self.state.last_tick and event["timestamp"] < self.state.last_tick) or (
             self.state.last_known_tick and event["timestamp"] < self.state.last_known_tick
         ):
-            # Always skip not-afk status events with old timestamps
-            if event["data"] == {"status": "not-afk"}:
+            # Always skip not-afk status events with old timestamps (an open lid
+            # is one too, and may have been open since before the absence)
+            if event["data"].get("status") == "not-afk":
                 return True
 
             # For other events, check additional conditions
@@ -1810,6 +1926,15 @@ class Exporter:
         if self.state.last_tick is None and self.start_time:
             self.state.last_tick = self.start_time
 
+        if (
+            self._pipeline.is_live
+            and self.state.last_tick is not None
+            and self._export_late_answers()
+        ):
+            # Look at the activity since with a fresh cache
+            self._last_tick_had_completed_events = True
+            return True
+
         # Update pipeline's last_tick before fetching (may have changed since init)
         self._pipeline.last_tick = self.state.last_tick
 
@@ -1884,7 +2009,7 @@ class Exporter:
                         if new_overlapping or self._carried_ask_away(event)[1]:
                             self.ensure_tag_exported(tag_result.tags, event)
                             for ask in new_overlapping:
-                                self._exported_ask_away_timestamps.add(ask["timestamp"])
+                                self._exported_answers.add(_answer_key(ask))
                     return True
                 continue
 
@@ -2099,7 +2224,7 @@ class Exporter:
                     new_range=(_cache_start, _now + CACHE_LOOKAHEAD_MARGIN),
                     whole_status_events=True,
                 )
-                self._last_cache_rebuild: datetime = _now
+                self._last_cache_rebuild: datetime | None = _now
 
         # If process_all is True, keep finding activity until there's none left
         if process_all:
@@ -2162,6 +2287,8 @@ class Exporter:
                 # Invalidate rolling cache so the next burst re-fetches fresh data
                 if not self.end_time and not self.test_data:
                     self.event_fetcher.reset_cache()
+                    # Even within 10 s: uncached, the server clips events to last_tick
+                    self._last_cache_rebuild = None
 
             return True
 

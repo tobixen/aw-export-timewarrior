@@ -228,7 +228,7 @@ class TestEnsureTagExported:
         assert "meeting" in calls_by_since.get(meeting_ts, set()), (
             f"Expected 'meeting' tagged at {meeting_ts}, got: {calls_by_since}"
         )
-        assert exporter._exported_ask_away_timestamps == {tea_ts, meeting_ts}
+        assert exporter._exported_answers == {tea_ts, meeting_ts}
 
 
 class TestExporterTick:
